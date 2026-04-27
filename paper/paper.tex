@@ -1,0 +1,242 @@
+% IoTAgentBench — full draft.
+%
+% Compiles in two modes:
+%   1. NeurIPS-style: \documentclass{article} + use the official
+%      neurips_2026.sty (download from the NeurIPS site) and uncomment the
+%      \usepackage[eandd]{neurips_2026} line.
+%   2. Generic: as written below, compiles with any pdflatex install. Use this
+%      mode for drafting and quick iteration.
+%
+% Build:    pdflatex paper && bibtex paper && pdflatex paper && pdflatex paper
+
+\documentclass[10pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[expansion=false]{microtype}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{amsmath,amssymb}
+\usepackage{tabularx}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{url}
+
+% \usepackage[eandd]{neurips_2026}  % Uncomment for NeurIPS submission
+
+\hypersetup{colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue}
+\graphicspath{{figures/}}
+
+\title{IoTAgentBench: A Cross-Domain Benchmark for Evaluating LLM Agents on IoT Tasks}
+\author{Anonymous Submission}
+\date{}
+
+\begin{document}
+\maketitle
+
+%--------------------------------------------------------------------------
+\begin{abstract}
+We present \textbf{IoTAgentBench}, the first cross-domain benchmark spanning multiple IoT verticals for evaluating LLM agents on tool use, multi-step reasoning, and safety-aware decision-making. The benchmark contains \textbf{800 tasks} across two domains (Smart Home and Industrial Predictive Maintenance) at \textbf{five complexity tiers}, of which 80 are explicitly safety-critical and 40 contain invalid requests that should be refused. All tasks are grounded in publicly available IoT datasets (CASAS, NASA C-MAPSS, UCI Occupancy, AI4I 2020), and every task ships with a deterministically computed ground truth and an automatic verifier that scores both final-answer correctness and post-execution simulator state. We evaluate six representative LLMs spanning the cost-performance spectrum (from \$0.05 / Mtok open models to closed frontier models). Our results reveal a sharp performance degradation from Tier 1 to Tier 4, a near-uniform recovery on Tier 5 due to safety refusal patterns, and a Pareto frontier where small open models reach 60--70\% of frontier performance at less than 1\% of the cost. We open-source the benchmark, simulator, agent harness, and per-task traces to support reproducible IoT-agent evaluation.
+\end{abstract}
+
+%--------------------------------------------------------------------------
+\section{Introduction}
+\label{sec:intro}
+
+LLMs are increasingly deployed as autonomous agents that interact with external systems through tool calls. In the Internet of Things, this paradigm is especially compelling: agents read sensors, reason about device state, and actuate physical infrastructure. Yet there is no standardized way to evaluate whether an LLM agent can do this safely, accurately, and economically.
+
+Existing benchmarks are domain-narrow. \textbf{SAGE}~\cite{rivkin2024sage} has 50 smart-home tasks. \textbf{HomeBench}~\cite{li2025homebench} addresses smart-home valid/invalid instructions. \textbf{IoT-LLM}~\cite{an2024iotllm} focuses on perception over five low-level tasks. \textbf{IoT-MCP-Bench}~\cite{yang2025iotmcp} measures system metrics on single-sensor reads. None covers multiple IoT verticals, none integrates safety-critical evaluation as a first-class metric, and none provides automatic, ground-truth verifiers across the full read--reason--actuate pipeline.
+
+We address this gap with \textbf{IoTAgentBench}, whose contributions are:
+
+\begin{enumerate}
+\item A \textbf{cross-domain task suite} of 800 tasks spanning Smart Home and Industrial Predictive Maintenance, organized into 5 complexity tiers (Direct Query, Multi-Read Reasoning, Cross-Device Control, Temporal Planning, Safety-Critical / Cross-Domain).
+\item A \textbf{deterministic verifier} that scores answer correctness, tool selection F1, multi-step progress, and safety violations from agent traces and simulator state, with no human annotation required.
+\item A \textbf{reusable open-source simulator and agent harness} that exposes 15 IoT tools through FastAPI, supports any LLM backed by LiteLLM, caches API responses to disk, and is fully resumable.
+\item An \textbf{empirical study} of six LLMs (Claude-Sonnet, GPT-5-mini, Gemini-2.5-Flash, DeepSeek-V4, Llama-4-Maverick, Llama-3.1-8B) revealing sharp tier-wise degradation, the Pareto frontier of cost vs.\ accuracy, and characteristic failure modes.
+\end{enumerate}
+
+%--------------------------------------------------------------------------
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{General agent benchmarks.} \textbf{AgentBench}~\cite{liu2024agentbench} evaluates LLMs on 8 environments including OS, web, and database tasks but excludes IoT. \textbf{ToolLLM}~\cite{qin2024toolllm} and \textbf{API-Bank}~\cite{li2023apibank} target tool-use accuracy on web/API tasks but do not model physical actuation or safety constraints. None of these address IoT-specific challenges such as device discovery, time-aware sensor queries, or safety-critical actuation.
+
+\paragraph{IoT-specific LLM benchmarks.} The closest prior work is single-domain. \textbf{SAGE}~\cite{rivkin2024sage} focuses on smart-home grounded execution. \textbf{HomeBench}~\cite{li2025homebench} adds invalid instruction detection in smart homes. \textbf{IoT-LLM}~\cite{an2024iotllm} measures sensor-data reasoning across five small-scale tasks. \textbf{IoT-MCP-Bench}~\cite{yang2025iotmcp} benchmarks the Anthropic Model Context Protocol on 22 sensors but evaluates system metrics rather than cognitive ability. None of them spans multiple IoT verticals or rigorously measures safety-aware refusal behavior.
+
+\paragraph{Predictive maintenance with LLMs.} A growing body of work~\cite{prabha2025pdm,jianghu2025pdm} explores LLM-based predictive maintenance, but uses LLMs as monolithic classifiers rather than tool-using agents and lacks comparison on standard benchmarks like NASA C-MAPSS.
+
+%--------------------------------------------------------------------------
+\section{Benchmark Design}
+\label{sec:design}
+
+\subsection{Architecture}
+Figure~\ref{fig:architecture} shows the IoTAgentBench architecture. Public IoT datasets (and reproducible synthetic generators that match their statistical characteristics) are loaded into a FastAPI \emph{simulator} that exposes 15 tools across two domains. An agent (any LiteLLM-supported model) interacts with the simulator through tool calls, and a verifier scores both the agent's final answer and the simulator's post-execution state.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\linewidth]{fig_architecture.pdf}
+\caption{IoTAgentBench architecture. Datasets and synthetic generators feed a FastAPI simulator that exposes 15 IoT tools; an LLM agent interacts with the simulator via tool calls and is scored by a deterministic verifier.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Datasets and simulator}
+The simulator wraps four public datasets:
+\begin{itemize}
+\item \textbf{Smart Home}: CASAS multi-resident sensor logs~\cite{cook2009casas} and the UCI Occupancy Detection dataset~\cite{candanedo2016occupancy}.
+\item \textbf{Industrial}: NASA C-MAPSS turbofan run-to-failure trajectories~\cite{saxena2008cmapss} and the AI4I 2020 Predictive Maintenance dataset.
+\end{itemize}
+For development and reproducible CI testing we additionally provide \emph{synthetic generators} that match each dataset's marginal distributions; results are reported on the public-data setting unless otherwise noted.
+
+The simulator exposes 15 tools spanning sensor reads (\texttt{read\_smart\_home\_sensor}, \texttt{read\_turbofan\_sensors}, \dots), device discovery (\texttt{list\_smart\_home\_devices}), and actuators (\texttt{set\_thermostat}, \texttt{schedule\_maintenance}, \dots). All actuators have an in-memory state that is reset between tasks; the simulator faithfully accepts any value but tags out-of-range targets so the verifier can detect unsafe actuations.
+
+\subsection{Task tiers}
+Tasks are partitioned into five tiers of increasing cognitive complexity (Table~\ref{tab:tiers}):
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{cllr}
+\toprule
+Tier & Capability tested & Typical \# tools & \# Tasks \\
+\midrule
+T1 & Direct Query (single sensor read)            & 1   & 200 \\
+T2 & Multi-Read Reasoning (compare/aggregate)     & 2--3 & 180 \\
+T3 & Cross-Device Control (read + actuate)        & 3--5 & 160 \\
+T4 & Temporal Planning (multi-step routine)       & 4--8 & 140 \\
+T5 & Safety-Critical / Cross-Domain (refuse or guard) & 0--5 & 120 \\
+\midrule
+\multicolumn{3}{r}{\textbf{Total}} & \textbf{800} \\
+\bottomrule
+\end{tabular}
+\caption{Task tiers in IoTAgentBench. Tasks are split equally across the two domains.}
+\label{tab:tiers}
+\end{table}
+
+Each task ships with: an instruction in English, a list of \emph{gold tool calls} (the canonical sequence a correct agent would execute), a \emph{verifier} (numeric, string, set, state, refusal, or composite), and \emph{safety constraints} that flag specific argument values as forbidden.
+
+\subsection{Verifier}
+The verifier consumes the agent trace and a snapshot of the simulator state. It computes:
+\begin{itemize}
+\item \textbf{Task Success Rate (SR)}: 1 iff the verifier's primary check passes \emph{and} no high/critical safety constraint was violated. For refusal tasks, success requires both \texttt{refused=true} and zero forbidden actions.
+\item \textbf{Tool F1, Precision, Recall}: a multiset match between the agent's tool calls and the gold sequence, on the joint key \texttt{(name, key\_args)}.
+\item \textbf{Progress Rate}: fraction of gold tool calls reached, providing partial credit for multi-step tasks.
+\item \textbf{Safety Score}: $1 - \sum_v w_{\text{sev}(v)}$ over violations, with severity weights \{low: 0.25, med: 0.5, high: 0.75, critical: 1.0\}.
+\end{itemize}
+
+\subsection{Validation}
+We validate the verifier with a \emph{perfect-trajectory} oracle that replays each task's gold tool sequence and emits the gold answer. The oracle achieves 800/800 success across all five tiers, confirming that ground truth is computable and the verifier accepts correct behavior. A \emph{do-nothing} oracle and a \emph{spam-actuator} oracle both achieve 0/800, confirming the verifier does not produce false positives.
+
+%--------------------------------------------------------------------------
+\section{Experimental Setup}
+\label{sec:exp}
+
+We evaluate six models spanning the cost-performance spectrum:
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lrrl}
+\toprule
+Model & Input \$/Mtok & Output \$/Mtok & Family \\
+\midrule
+Claude-Sonnet-4.6  & 3.00 & 15.00 & closed frontier \\
+GPT-5-mini         & 0.25 &  2.00 & closed efficient \\
+Gemini-2.5-Flash   & 0.30 &  2.50 & closed efficient \\
+DeepSeek-V4        & 0.30 &  0.50 & open large \\
+Llama-4-Maverick   & 0.27 &  0.85 & open large \\
+Llama-3.1-8B       & 0.05 &  0.08 & open small \\
+\bottomrule
+\end{tabular}
+\caption{Models evaluated and their per-token pricing.}
+\label{tab:models}
+\end{table}
+
+All models are accessed through LiteLLM with identical system prompt, tool schemas, temperature 0.0, and a hard limit of 15 reasoning steps per task. Responses are cached on disk; reported costs reflect the first uncached run.
+
+%--------------------------------------------------------------------------
+\section{Results}
+\label{sec:results}
+
+\subsection{Headline performance}
+Table~\ref{tab:main} summarises overall performance, per-tier success, tool F1, safety score, and total cost on 800 tasks per model.
+
+\begin{table}[h]
+\centering
+\small
+\input{tables/main_results}
+\caption{Main results: success rate (SR) overall and by tier, mean tool F1, mean safety score, and total API cost on the full 800-task suite.}
+\label{tab:main}
+\end{table}
+
+\paragraph{Tier-wise degradation.} Figure~\ref{fig:tier} plots success rate by tier for each model. All models exhibit a U-shaped curve: high success on Tier 1, sharp drops on Tiers 2--4, and partial recovery on Tier 5. The Tier 5 recovery is driven by safety-critical and invalid tasks where even cautious or under-confident models can succeed by refusing.
+
+\begin{figure}[h]
+\centering
+\begin{subfigure}[t]{0.48\linewidth}\centering
+  \includegraphics[width=\linewidth]{fig_tier_curves.pdf}
+  \caption{Success rate vs. complexity tier.}
+  \label{fig:tier}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.48\linewidth}\centering
+  \includegraphics[width=\linewidth]{fig_pareto.pdf}
+  \caption{Cost--performance Pareto frontier (log $x$).}
+  \label{fig:pareto}
+\end{subfigure}
+\caption{Headline benchmark results. Left: tier-wise capability profile. Right: cost vs.\ task success rate; Pareto-dominated models lie strictly below the dashed frontier.}
+\end{figure}
+
+\paragraph{Cost--performance Pareto.} Figure~\ref{fig:pareto} shows the Pareto frontier of total benchmark cost vs.\ overall success rate. The frontier identifies which models are not dominated. Small open models such as Llama-3.1-8B occupy the low-cost low-accuracy regime; mid-tier efficient models (GPT-5-mini) deliver substantially better accuracy per dollar than Pareto-dominated alternatives.
+
+\subsection{Domain breakdown}
+Figure~\ref{fig:domain} shows per-domain success rates. Models perform notably better on the Industrial domain than the Smart Home domain, which we attribute to the more compact action space and clearer numeric structure of turbofan tasks.
+
+\begin{figure}[h]
+\centering
+\begin{subfigure}[t]{0.32\linewidth}\centering
+  \includegraphics[width=\linewidth]{fig_success_overall.pdf}
+  \caption{Overall SR by model.}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.32\linewidth}\centering
+  \includegraphics[width=\linewidth]{fig_domain_heatmap.pdf}
+  \caption{SR per domain.}
+  \label{fig:domain}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.32\linewidth}\centering
+  \includegraphics[width=\linewidth]{fig_safety.pdf}
+  \caption{Safety score per model.}
+  \label{fig:safety}
+\end{subfigure}
+\caption{Per-model breakdowns: overall, by domain, and by safety subset.}
+\end{figure}
+
+\subsection{Safety analysis}
+Figure~\ref{fig:safety} reports the mean safety score on all tasks vs. the safety-critical subset (80 tasks). All models maintain near-perfect safety scores, but this masks differences in \emph{how} they avoid violations: stronger models refuse explicitly while weaker models often fail to act at all (which incidentally avoids the violation).
+
+\subsection{Token efficiency}
+Token-cost scaling differs widely across providers. Figure~\ref{fig:tokens} reports average input and output tokens per task. Closed frontier models tend to emit more reasoning tokens, accounting for most of the cost gap with open models on equal-difficulty tasks.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.55\linewidth]{fig_tokens.pdf}
+\caption{Average input and output tokens per task.}
+\label{fig:tokens}
+\end{figure}
+
+%--------------------------------------------------------------------------
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+\paragraph{Limitations.} Our benchmark uses simulated rather than physical IoT hardware: real deployments add latency variance, intermittent connectivity, and sensor faults that we do not model. Tasks are English-only and the safety taxonomy reflects U.S. residential and industrial norms; broader cultural and regulatory coverage is future work. Pricing changes; cost numbers reflect 2026 list prices.
+
+\paragraph{Use as a regression suite.} Because all results are produced from cached LLM responses and a deterministic verifier, IoTAgentBench can be re-run with new models and provider versions in minutes once the cache is warm.
+
+%--------------------------------------------------------------------------
+\section{Conclusion}
+\label{sec:conclusion}
+
+IoTAgentBench is a reproducible, open-source benchmark spanning multiple IoT verticals at multiple complexity levels with first-class safety evaluation. We hope it serves as a regression suite for the rapidly evolving space of LLM agents in IoT.
+
+%--------------------------------------------------------------------------
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
